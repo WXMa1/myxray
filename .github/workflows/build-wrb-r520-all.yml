@@ -800,7 +800,7 @@ jobs:
       - name: Checkout pinned R520 endpoint patch
         uses: actions/checkout@v4
         with:
-          ref: 82e0d55f6dbc04fb011b4a056907f1841f4afc84
+          ref: bba9e2ad007ac977d5b5aba039fa099c8bb86ac0
           path: r520-patches
           persist-credentials: false
 
@@ -808,7 +808,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git -C r520-patches rev-parse HEAD)" = '82e0d55f6dbc04fb011b4a056907f1841f4afc84'
+          test "$(git -C r520-patches rev-parse HEAD)" = 'bba9e2ad007ac977d5b5aba039fa099c8bb86ac0'
           cd xray-core
           python3 ../r520-patches/scripts/patch_r520_endpoint.py
           export PATH="$(go env GOPATH)/bin:$PATH"
@@ -969,7 +969,7 @@ jobs:
             echo "r518_effective_patch_sha256=$(sha256sum ../r518-effective.patch | cut -d ' ' -f 1)"
             echo "r519_patch_commit=c782bc0dee4faac8e6ab1ae1aa9f0ea2cda90f4b"
             echo "r519_effective_patch_sha256=$(sha256sum ../r519-effective.patch | cut -d ' ' -f 1)"
-            echo "r520_patch_commit=82e0d55f6dbc04fb011b4a056907f1841f4afc84"
+            echo "r520_patch_commit=bba9e2ad007ac977d5b5aba039fa099c8bb86ac0"
             echo "r520_effective_patch_sha256=$(sha256sum ../r520-effective.patch | cut -d ' ' -f 1)"
             echo "observatory_snapshot=proto_clone_under_status_lock"
             echo "r517_inline_patch_sha256=$(sha256sum /tmp/r517-health.patch | cut -d ' ' -f 1)"
@@ -1205,7 +1205,7 @@ jobs:
             echo "r518_effective_patch_sha256=$(sha256sum ../r518-effective.patch | cut -d ' ' -f 1)"
             echo "r519_patch_commit=c782bc0dee4faac8e6ab1ae1aa9f0ea2cda90f4b"
             echo "r519_effective_patch_sha256=$(sha256sum ../r519-effective.patch | cut -d ' ' -f 1)"
-            echo "r520_patch_commit=82e0d55f6dbc04fb011b4a056907f1841f4afc84"
+            echo "r520_patch_commit=bba9e2ad007ac977d5b5aba039fa099c8bb86ac0"
             echo "r520_effective_patch_sha256=$(sha256sum ../r520-effective.patch | cut -d ' ' -f 1)"
             echo 'android_adapter=WRB-R520'
             echo 'elf_64bit_min_load_alignment=16384'
