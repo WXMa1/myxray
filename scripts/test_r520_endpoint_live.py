@@ -39,6 +39,10 @@ def wait_for(fn, timeout=30):
         except (OSError, ValueError, KeyError):
             pass
         time.sleep(0.2)
+    try:
+        print("last metrics:", json.dumps(metrics(),ensure_ascii=False),flush=True)
+    except Exception as e:
+        print("metrics unavailable:",str(e),flush=True)
     raise AssertionError("timed out waiting for real core state")
 
 def core(name, config):
@@ -58,7 +62,7 @@ def stop(p):
         except subprocess.TimeoutExpired: p.kill(); p.wait()
 
 def server(name,ip,port):
-    return core(name,{"log":{"loglevel":"warning"},"inbounds":[{"listen":ip,"port":port,"protocol":"vless","settings":{"clients":[{"id":uid}],"decryption":"none"},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"certificates":[{"certificateFile":str(root/"cert.pem"),"keyFile":str(root/"key.pem")}]}}}],"outbounds":[{"protocol":"freedom"}]})
+    return core(name,{"log":{"loglevel":"info"},"inbounds":[{"listen":ip,"port":port,"protocol":"vless","settings":{"clients":[{"id":uid}],"decryption":"none"},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"certificates":[{"certificateFile":str(root/"cert.pem"),"keyFile":str(root/"key.pem")}]}}}],"outbounds":[{"protocol":"freedom"}]})
 
 def rpc_call(method,tags,expected=None,new_ip=None,success=True):
     req={"token":token,"tags":tags}
@@ -73,7 +77,7 @@ def rpc_call(method,tags,expected=None,new_ip=None,success=True):
 
 def metrics():
     with urllib.request.urlopen("http://127.0.0.1:19488/debug/vars",timeout=1) as r:
-        return json.load(r)["observatory"]
+        return json.load(r)["observatory"] or {}
 
 def socks(port,target_port):
     s=socket.create_connection(("127.0.0.1",port),timeout=3)
@@ -126,14 +130,14 @@ try:
     tags=["__wrb_p_a","__wrb_p_b","__wrb_p_peer","__wrb_p_bad"]
     def outbound(tag,port):
         return {"tag":tag,"protocol":"vless","settings":{"vnext":[{"address":host,"port":port,"users":[{"id":uid,"encryption":"none"}]}]},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":host},"sockopt":{"interface":"lo","domainStrategy":"ForceIP"}}}
-    config={"log":{"loglevel":"warning"},
+    config={"log":{"loglevel":"info"},
       "api":{"tag":"api","services":["WRBEndpointService"],"wrbEndpointToken":token},
       "inbounds":[{"tag":"api","listen":"127.0.0.1","port":19480,"protocol":"dokodemo-door","settings":{"address":"127.0.0.1"}}]+[{"tag":"s"+str(i),"listen":"127.0.0.1","port":19481+i,"protocol":"socks","settings":{"auth":"noauth","udp":True}} for i in range(4)],
       "outbounds":[{"tag":"blocked","protocol":"blackhole"}]+[outbound(tag,24444 if i==2 else 24443) for i,tag in enumerate(tags)],
       "routing":{"rules":[{"type":"field","inboundTag":["api"],"outboundTag":"api"}]+[{"type":"field","inboundTag":["s"+str(i)],"outboundTag":tag} for i,tag in enumerate(tags)]},
       "dns":{"hosts":{"full:"+host:[old]},"servers":["localhost"],"disableFallbackIfMatch":True},
       "metrics":{"listen":"127.0.0.1:19488"},
-      "observatory":{"subjectSelector":tags,"probeUrls":["https://127.0.0.1:24445/"],"probeTimeout":"2s","probeInterval":"1s","probeFailureInterval":"1s","probeRecoveryInterval":"1s","enableConcurrency":True}}
+      "observatory":{"subjectSelector":tags,"probeUrls":["https://127.0.0.1:24445/"],"probeTimeout":"5s","probeInterval":"1s","probeFailureInterval":"1s","probeRecoveryInterval":"1s","enableConcurrency":True}}
     client=core("client",config)
     wait_for(lambda: all(metrics().get(t,{}).get("alive",False) for t in tags),35)
     assert rpc_call("Inspect",tags)["addresses"]=={t:host for t in tags}
@@ -166,7 +170,7 @@ finally:
         f.seek(0)
         data=f.read()
         print("=== "+str(f.name)+" ===")
-        print(data[-10000:])
+        print(data[-22000:])
         f.close()
     for ip in [old,new,missing]:
         subprocess.run(["ip","addr","del",ip+"/32","dev","lo"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
