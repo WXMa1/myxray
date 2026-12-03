@@ -800,7 +800,7 @@ jobs:
       - name: Checkout pinned R520 endpoint patch
         uses: actions/checkout@v4
         with:
-          ref: 5a868e95afb5885252c9cd346e9ed5803e35b4d8
+          ref: 82e0d55f6dbc04fb011b4a056907f1841f4afc84
           path: r520-patches
           persist-credentials: false
 
@@ -808,15 +808,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git -C r520-patches rev-parse HEAD)" = '5a868e95afb5885252c9cd346e9ed5803e35b4d8'
+          test "$(git -C r520-patches rev-parse HEAD)" = '82e0d55f6dbc04fb011b4a056907f1841f4afc84'
           cd xray-core
           python3 ../r520-patches/scripts/patch_r520_endpoint.py
           export PATH="$(go env GOPATH)/bin:$PATH"
           protoc --go_out=. --go_opt=paths=source_relative app/proxyman/command/command.proto
-          gofmt -w infra/conf/api.go app/dispatcher/default.go app/dispatcher/wrb_r520*.go app/proxyman/outbound/wrb_r520*.go app/proxyman/command/wrb_r520*.go app/observatory/observer.go app/observatory/wrb_r519.go app/observatory/wrb_r520*.go
-          git add -N app/dispatcher/wrb_r520*.go app/proxyman/outbound/wrb_r520*.go app/proxyman/command/wrb_r520*.go app/observatory/wrb_r520*.go
+          gofmt -w infra/conf/api.go app/dispatcher/default.go app/dispatcher/wrb_r520*.go app/proxyman/outbound/wrb_r520*.go app/proxyman/command/wrb_r520*.go app/proxyman/outbound/handler.go transport/internet/hysteria/dialer.go transport/internet/hysteria/wrb_r520*.go app/observatory/observer.go app/observatory/wrb_r519.go app/observatory/wrb_r520*.go
+          git add -N app/dispatcher/wrb_r520*.go app/proxyman/outbound/wrb_r520*.go app/proxyman/command/wrb_r520*.go app/observatory/wrb_r520*.go transport/internet/hysteria/wrb_r520*.go
           git diff --check
-          git diff -- app/observatory infra/conf app/router app/dns app/dispatcher app/metrics app/proxyman > "$GITHUB_WORKSPACE/r520-effective.patch"
+          git diff -- app/observatory infra/conf app/router app/dns app/dispatcher app/metrics app/proxyman transport/internet/hysteria > "$GITHUB_WORKSPACE/r520-effective.patch"
           test -s "$GITHUB_WORKSPACE/r520-effective.patch"
           sha256sum "$GITHUB_WORKSPACE/r520-effective.patch"
 
@@ -903,14 +903,14 @@ jobs:
 
           go test ./app/router ./app/observatory ./infra/conf -count=1
           go test ./app/dns ./app/dispatcher ./app/metrics -run '^TestR51[89]' -count=1
-          go test ./app/proxyman/outbound ./app/proxyman/command -run '^TestR520' -count=1
+          go test ./app/proxyman/outbound ./app/proxyman/command ./transport/internet/hysteria -run '^TestR520' -count=1
 
           echo "========================================"
           echo "Race tests: WRR and Observatory"
           echo "========================================"
           CGO_ENABLED=1 go test -race ./app/router ./app/observatory -count=1
           CGO_ENABLED=1 go test -race ./app/dns ./app/dispatcher -run '^TestR51[89]' -count=1
-          CGO_ENABLED=1 go test -race ./app/proxyman/outbound ./app/proxyman/command -run '^TestR520' -count=1
+          CGO_ENABLED=1 go test -race ./app/proxyman/outbound ./app/proxyman/command ./transport/internet/hysteria -run '^TestR520' -count=1
 
           echo "========================================"
           echo "Vet: WRR, Observatory, AnyTLS and routing"
@@ -969,7 +969,7 @@ jobs:
             echo "r518_effective_patch_sha256=$(sha256sum ../r518-effective.patch | cut -d ' ' -f 1)"
             echo "r519_patch_commit=c782bc0dee4faac8e6ab1ae1aa9f0ea2cda90f4b"
             echo "r519_effective_patch_sha256=$(sha256sum ../r519-effective.patch | cut -d ' ' -f 1)"
-            echo "r520_patch_commit=5a868e95afb5885252c9cd346e9ed5803e35b4d8"
+            echo "r520_patch_commit=82e0d55f6dbc04fb011b4a056907f1841f4afc84"
             echo "r520_effective_patch_sha256=$(sha256sum ../r520-effective.patch | cut -d ' ' -f 1)"
             echo "observatory_snapshot=proto_clone_under_status_lock"
             echo "r517_inline_patch_sha256=$(sha256sum /tmp/r517-health.patch | cut -d ' ' -f 1)"
@@ -985,6 +985,28 @@ jobs:
       # ======================================================
       # 9. Smoke-test AnyTLS configuration
       # ======================================================
+
+      - name: R520 live isolated endpoint transaction regression
+        if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
+        working-directory: xray-core
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat >/tmp/r520_rpc.go <<'GO'
+          package main
+          import("context";"fmt";"io";"os";"time";"google.golang.org/grpc";"google.golang.org/grpc/credentials/insecure";"google.golang.org/protobuf/types/known/wrapperspb")
+          func main(){
+            conn,e:=grpc.NewClient("127.0.0.1:19480",grpc.WithTransportCredentials(insecure.NewCredentials()),grpc.WithDisableRetry());if e!=nil{panic(e)};defer conn.Close()
+            b,e:=io.ReadAll(os.Stdin);if e!=nil{panic(e)}
+            ctx,cancel:=context.WithTimeout(context.Background(),20*time.Second);defer cancel()
+            out:=new(wrapperspb.StringValue)
+            e=conn.Invoke(ctx,"/wrb.endpoint.v1.EndpointService/"+os.Args[1],wrapperspb.String(string(b)),out)
+            if e!=nil{fmt.Fprintln(os.Stderr,e);os.Exit(2)}
+            fmt.Println(out.Value)
+          }
+          GO
+          CGO_ENABLED=0 go build -o /tmp/r520-rpc /tmp/r520_rpc.go
+          sudo -E python3 ../r520-patches/scripts/test_r520_endpoint_live.py dist/xray-wrr-anytls-r520-linux-amd64 /tmp/r520-rpc | tee "$GITHUB_WORKSPACE/r520-live-qa.txt"
 
       - name: Smoke-test AnyTLS outbound config
         if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
@@ -1183,7 +1205,7 @@ jobs:
             echo "r518_effective_patch_sha256=$(sha256sum ../r518-effective.patch | cut -d ' ' -f 1)"
             echo "r519_patch_commit=c782bc0dee4faac8e6ab1ae1aa9f0ea2cda90f4b"
             echo "r519_effective_patch_sha256=$(sha256sum ../r519-effective.patch | cut -d ' ' -f 1)"
-            echo "r520_patch_commit=5a868e95afb5885252c9cd346e9ed5803e35b4d8"
+            echo "r520_patch_commit=82e0d55f6dbc04fb011b4a056907f1841f4afc84"
             echo "r520_effective_patch_sha256=$(sha256sum ../r520-effective.patch | cut -d ' ' -f 1)"
             echo 'android_adapter=WRB-R520'
             echo 'elf_64bit_min_load_alignment=16384'
