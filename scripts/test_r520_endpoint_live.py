@@ -62,7 +62,7 @@ def stop(p):
         except subprocess.TimeoutExpired: p.kill(); p.wait()
 
 def server(name,ip,port):
-    return core(name,{"log":{"loglevel":"info"},"inbounds":[{"listen":ip,"port":port,"protocol":"vless","settings":{"clients":[{"id":uid}],"decryption":"none"},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"certificates":[{"certificateFile":str(root/"cert.pem"),"keyFile":str(root/"key.pem")}]}}}],"outbounds":[{"protocol":"freedom"}]})
+    return core(name,{"log":{"loglevel":"info"},"inbounds":[{"listen":ip,"port":port,"protocol":"vless","settings":{"clients":[{"id":uid}],"decryption":"none"},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"certificates":[{"certificateFile":str(root/"cert.pem"),"keyFile":str(root/"key.pem")}]}}}],"outbounds":[{"protocol":"freedom","settings":{"finalRules":[{"action":"allow","network":"tcp","ip":["127.0.0.1/32"],"port":"24445,24447"}]}}]})
 
 def rpc_call(method,tags,expected=None,new_ip=None,success=True):
     req={"token":token,"tags":tags}
@@ -129,7 +129,7 @@ try:
     candidate=server("candidate",new,24443)
     tags=["__wrb_p_a","__wrb_p_b","__wrb_p_peer","__wrb_p_bad"]
     def outbound(tag,port):
-        return {"tag":tag,"protocol":"vless","settings":{"vnext":[{"address":host,"port":port,"users":[{"id":uid,"encryption":"none"}]}]},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":host},"sockopt":{"interface":"lo","domainStrategy":"ForceIP"}}}
+        return {"tag":tag,"protocol":"vless","settings":{"vnext":[{"address":host,"port":port,"users":[{"id":uid,"encryption":"none"}]}]},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":host,"useSystemCA":True,"certificates":[{"certificateFile":str(root/"cert.pem"),"usage":"verify"}]},"sockopt":{"interface":"lo","domainStrategy":"ForceIP"}}}
     config={"log":{"loglevel":"info"},
       "api":{"tag":"api","services":["WRBEndpointService"],"wrbEndpointToken":token},
       "inbounds":[{"tag":"api","listen":"127.0.0.1","port":19480,"protocol":"dokodemo-door","settings":{"address":"127.0.0.1"}}]+[{"tag":"s"+str(i),"listen":"127.0.0.1","port":19481+i,"protocol":"socks","settings":{"auth":"noauth","udp":True}} for i in range(4)],
