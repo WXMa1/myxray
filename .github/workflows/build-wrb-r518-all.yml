@@ -1,0 +1,1144 @@
+
+# ============================================================
+# Xray-core + WRR + Selection Stats + AnyTLS
+# R5.1.8 - verified mobile baseline ac271d58692a63aa862407d5696be80dbab37362
+# Five CLI targets plus Android AAR; preserves R517 health patch
+# ============================================================
+
+name: WRB R518 Observatory and DNS diagnostics (all platforms)
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/build-wrb-r518-all.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-combined:
+    name: Combined / ${{ matrix.goos }}-${{ matrix.goarch }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+
+    strategy:
+      fail-fast: false
+      # Preserve ALL five platform targets of the user's successful V5 Action.
+      # Xray is a CLI core; WRB Manager remains Windows-only.
+      matrix:
+        include:
+          - { goos: linux,   goarch: amd64, suffix: linux-amd64,   ext: '' }
+          - { goos: linux,   goarch: arm64, suffix: linux-arm64,   ext: '' }
+          - { goos: windows, goarch: amd64, suffix: windows-amd64, ext: '.exe' }
+          - { goos: darwin,  goarch: amd64, suffix: darwin-amd64,  ext: '' }
+          - { goos: darwin,  goarch: arm64, suffix: darwin-arm64,  ext: '' }
+          - { goos: android, goarch: arm64, suffix: android-aar, ext: '' }
+
+    steps:
+
+      # ======================================================
+      # 1. Checkout repositories
+      # ======================================================
+
+      - name: Checkout original WRR patch repository
+        uses: actions/checkout@v4
+        with:
+          path: patch-repo
+          ref: 7430e131dad6143730c8a70956ae2093cac11f3c
+          persist-credentials: false
+
+      - name: Checkout official Xray-core
+        uses: actions/checkout@v4
+        with:
+          repository: XTLS/Xray-core
+          ref: a52db8f6ed19384dbc91a6f7e2cf4c09fbe7c2ca
+          path: xray-core
+          persist-credentials: false
+
+      - name: Checkout pinned AnyTLS implementation
+        uses: actions/checkout@v4
+        with:
+          repository: ynetlab/Xray-core
+          ref: 0721f9b543a6c20f503c1ac181eeb27d98d808f2
+          path: anytls-source
+          persist-credentials: false
+
+      # ======================================================
+      # 2. Verify revisions
+      # ======================================================
+
+      - name: Check source revisions
+        id: revisions
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          expected='0721f9b543a6c20f503c1ac181eeb27d98d808f2'
+          actual="$(git -C anytls-source rev-parse HEAD)"
+
+          if [[ "$actual" != "$expected" ]]; then
+            echo "ERROR: AnyTLS commit mismatch"
+            exit 1
+          fi
+
+          upstream="$(git -C xray-core rev-parse HEAD)"
+          echo "Resolved upstream Xray ref: $upstream"
+
+          echo "upstream=$upstream" >> "$GITHUB_OUTPUT"
+          echo "upstream_short=${upstream:0:12}" >> "$GITHUB_OUTPUT"
+
+          echo "Xray upstream: $upstream"
+          echo "WRR patch repo: $(git -C patch-repo rev-parse HEAD)"
+          echo "AnyTLS commit: $actual"
+
+      # ======================================================
+      # 3. Verify WRR patch script
+      # ======================================================
+
+      - name: Verify original WRR patch script
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          script="$GITHUB_WORKSPACE/patch-repo/scripts/patch_weighted_balancer_with_stats.py"
+
+          if [[ ! -f "$script" ]]; then
+            echo "ERROR: WRR patch script missing: $script"
+            find patch-repo -maxdepth 3 -type f | head -60
+            exit 1
+          fi
+
+          python3 -m py_compile "$script"
+
+          echo "WRR patch script found."
+
+      # ======================================================
+      # 4. Apply WRR + Selection Stats
+      # ======================================================
+
+      - name: Apply original WRR + native selection-counter patch
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Applying WRR + Selection Stats patch..."
+
+          # Must run inside the Xray-core source root.
+          (
+            cd "$GITHUB_WORKSPACE/xray-core"
+
+            test -f go.mod
+
+            python3 "$GITHUB_WORKSPACE/patch-repo/scripts/patch_weighted_balancer_with_stats.py"
+          )
+
+          echo "WRR patch execution completed."
+
+          git -C xray-core add -N .
+          git -C xray-core diff --check
+
+          git -C xray-core diff \
+            --no-ext-diff \
+            --unified=0 \
+            > "$GITHUB_WORKSPACE/wrr-change.patch"
+
+          git -C xray-core diff --name-only \
+            > "$GITHUB_WORKSPACE/wrr-changed-files.txt"
+
+          if [[ ! -s "$GITHUB_WORKSPACE/wrr-changed-files.txt" ]]; then
+            echo "ERROR: WRR patch produced no changes."
+            exit 1
+          fi
+
+          # Verify WRR markers.
+          if ! grep -Eiq \
+            'weighted|wrr|round.?robin' \
+            "$GITHUB_WORKSPACE/wrr-change.patch"; then
+
+            echo "ERROR: WRR changes not detected."
+            exit 1
+          fi
+
+          # Verify Selection Stats markers.
+          if ! grep -Eiq \
+            'selection.{0,80}(stat|count)|(stat|count).{0,80}selection' \
+            "$GITHUB_WORKSPACE/wrr-change.patch"; then
+
+            echo "ERROR: Selection Stats changes not detected."
+            exit 1
+          fi
+
+          {
+            echo "wrr_patch_script=scripts/patch_weighted_balancer_with_stats.py"
+
+            echo "wrr_patch_commit=$(git -C "$GITHUB_WORKSPACE/patch-repo" rev-parse HEAD)"
+
+            echo "wrr_diff_markers=verified"
+            echo "selection_stats_diff_markers=verified"
+
+            echo "changed_files:"
+            cat "$GITHUB_WORKSPACE/wrr-changed-files.txt"
+
+          } > "$GITHUB_WORKSPACE/wrr-validation.txt"
+
+          cat "$GITHUB_WORKSPACE/wrr-validation.txt"
+
+      # All R5.1.7 changes are embedded in THIS YAML (no extra scripts).
+      # The existing myxray/scripts/patch_weighted_balancer_with_stats.py remains
+      # the sole reusable repository patch dependency, as in the known-good V5.
+      - name: Apply R5.1.7 health debounce and Observatory snapshot (inline)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > /tmp/r517-health.patch <<'WRB_R517_PATCH'
+          diff --git a/app/router/strategy_weightedroundrobin.go b/app/router/strategy_weightedroundrobin.go
+          --- a/app/router/strategy_weightedroundrobin.go
+          +++ b/app/router/strategy_weightedroundrobin.go
+          @@ -34,6 +34,12 @@
+           	current map[string]float64
+           	rules   []weightedRoundRobinRule
+           
+          +	// Health state is per WRR instance and counts only independent probes.
+          +	// It is intentionally separate from Observatory's raw health state,
+          +	// which other balancers (including DNS) may still need immediately.
+          +	healthMu    sync.Mutex
+          +	healthByTag map[string]wrrHealthState
+          +
+           	statsMu                 sync.Mutex
+           	statsManager            featurestats.Manager
+           	selectionCounters       map[string]featurestats.Counter
+          @@ -44,6 +50,11 @@
+           	match  string
+           	regexp *regexp.Regexp
+           	weight float64
+          +}
+          +
+          +type wrrHealthState struct {
+          +	lastTryTime int64
+          +	failures    uint8
+           }
+           
+           // NewWeightedRoundRobinStrategy creates a smooth weighted round-robin strategy.
+          @@ -55,6 +66,7 @@
+           		FallbackTag:       fallbackTag,
+           		current:           make(map[string]float64),
+           		selectionCounters: make(map[string]featurestats.Counter),
+          +		healthByTag:       make(map[string]wrrHealthState),
+           	}
+           	if settings == nil {
+           		return s, nil
+          @@ -246,19 +258,66 @@
+           
+           	statusMap := make(map[string]*observatory.OutboundStatus, len(result.Status))
+           	for _, outboundStatus := range result.Status {
+          -		statusMap[outboundStatus.OutboundTag] = outboundStatus
+          -	}
+          -	alive := make([]string, 0, len(candidates))
+          -	for _, candidate := range candidates {
+          -		if outboundStatus, found := statusMap[candidate]; found {
+          -			if outboundStatus.Alive {
+          -				alive = append(alive, candidate)
+          +		if outboundStatus != nil && outboundStatus.OutboundTag != "" {
+          +			statusMap[outboundStatus.OutboundTag] = outboundStatus
+          +		}
+          +	}
+          +	return s.filterHealthSnapshots(candidates, statusMap)
+          +}
+          +
+          +// filterHealthSnapshots affects only WRR candidate eligibility. One probe
+          +// failure retains the outbound; two DISTINCT failed LastTryTime values
+          +// exclude it from new selections. A later successful probe restores it.
+          +// Re-reading the same Observatory snapshot must never count as a probe.
+          +// Unknown/missing observation data is allowed, as in original Xray WRR.
+          +func (s *WeightedRoundRobinStrategy) filterHealthSnapshots(candidates []string, statuses map[string]*observatory.OutboundStatus) []string {
+          +	s.healthMu.Lock()
+          +	defer s.healthMu.Unlock()
+          +	if s.healthByTag == nil {
+          +		s.healthByTag = make(map[string]wrrHealthState)
+          +	}
+          +
+          +	eligible := make([]string, 0, len(candidates))
+          +	present := make(map[string]struct{}, len(candidates))
+          +	for _, tag := range candidates {
+          +		present[tag] = struct{}{}
+          +		status, observed := statuses[tag]
+          +		if !observed || status == nil {
+          +			// A newly introduced or no-longer-observed candidate follows
+          +			// Xray's original 'unknown means eligible' convention.
+          +			delete(s.healthByTag, tag)
+          +			eligible = append(eligible, tag)
+          +			continue
+          +		}
+          +
+          +		state := s.healthByTag[tag]
+          +		// LastTryTime is Unix seconds in this Xray generation. Zero is
+          +		// not a trustworthy probe identity. Older/replayed results also
+          +		// must not undo the decision made by a newer independent probe.
+          +		if status.LastTryTime > 0 && status.LastTryTime > state.lastTryTime {
+          +			// WRR is request-driven and may miss Observatory cycles.
+          +			// LastSeenTime records intervening successes even when no
+          +			// connection requested a WRR selection during those cycles.
+          +			// Such a success breaks a would-be consecutive failure run.
+          +			if status.Alive || status.LastSeenTime > state.lastTryTime {
+          +				state.failures = 0
+           			}
+          -		} else {
+          -			// Preserve Xray's existing behavior: candidates without
+          -			// observation data are considered alive.
+          -			alive = append(alive, candidate)
+          -		}
+          -	}
+          -	return alive
+          -}
+          +			if !status.Alive && state.failures < 2 {
+          +				state.failures++
+          +			}
+          +			state.lastTryTime = status.LastTryTime
+          +			s.healthByTag[tag] = state
+          +		}
+          +		if state.failures < 2 {
+          +			eligible = append(eligible, tag)
+          +		}
+          +	}
+          +	// Dynamic balancer updates must not preserve an old tag's health
+          +	// history across removal and later re-addition.
+          +	for tag := range s.healthByTag {
+          +		if _, stillPresent := present[tag]; !stillPresent {
+          +			delete(s.healthByTag, tag)
+          +		}
+          +	}
+          +	return eligible
+          +}
+          diff --git a/app/router/strategy_weightedroundrobin_test.go b/app/router/strategy_weightedroundrobin_test.go
+          --- a/app/router/strategy_weightedroundrobin_test.go
+          +++ b/app/router/strategy_weightedroundrobin_test.go
+          @@ -2,8 +2,10 @@
+           
+           import (
+           	"context"
+          +	"sync"
+           	"testing"
+           
+          +	"github.com/xtls/xray-core/app/observatory"
+           	appstats "github.com/xtls/xray-core/app/stats"
+           )
+           
+          @@ -113,3 +115,130 @@
+           		t.Fatalf("stats-disabled scheduling changed: %#v", counts)
+           	}
+           }
+          +
+          +func healthStatus(tag string, alive bool, at int64) *observatory.OutboundStatus {
+          +	return &observatory.OutboundStatus{OutboundTag: tag, Alive: alive, LastTryTime: at}
+          +}
+          +
+          +func TestWRRHealthDebounceIndependentProbes(t *testing.T) {
+          +	s, err := NewWeightedRoundRobinStrategy(nil, "node-a")
+          +	if err != nil {
+          +		t.Fatal(err)
+          +	}
+          +	candidates := []string{"node-a", "node-b"}
+          +	status := map[string]*observatory.OutboundStatus{
+          +		"node-a": healthStatus("node-a", true, 100),
+          +		"node-b": healthStatus("node-b", true, 100),
+          +	}
+          +	check := func(want int) {
+          +		t.Helper()
+          +		if got := len(s.filterHealthSnapshots(candidates, status)); got != want {
+          +			t.Fatalf("eligible=%d want=%d", got, want)
+          +		}
+          +	}
+          +	check(2)
+          +	status["node-a"] = healthStatus("node-a", false, 115)
+          +	for i := 0; i < 100; i++ {
+          +		check(2)
+          +	} // the same failed probe, many requests
+          +	status["node-a"] = healthStatus("node-a", false, 130)
+          +	check(1)                                             // only node-b remains
+          +	status["node-a"] = healthStatus("node-a", true, 115) // stale result
+          +	check(1)
+          +	status["node-a"] = healthStatus("node-a", true, 145)
+          +	check(2) // restore on a new successful probe
+          +}
+          +
+          +func TestWRRHealthDebounceMissedIntermediateSuccess(t *testing.T) {
+          +	s, err := NewWeightedRoundRobinStrategy(nil, "node-a")
+          +	if err != nil {
+          +		t.Fatal(err)
+          +	}
+          +	candidates := []string{"node-a"}
+          +	status := map[string]*observatory.OutboundStatus{
+          +		"node-a": {OutboundTag: "node-a", Alive: false, LastTryTime: 100, LastSeenTime: 90},
+          +	}
+          +	if got := s.filterHealthSnapshots(candidates, status); len(got) != 1 {
+          +		t.Fatal("first failure should not exclude")
+          +	}
+          +	// WRR was not invoked when a probe succeeded at 110. The last
+          +	// snapshot is a failure at 120 but LastSeenTime proves a success.
+          +	status["node-a"] = &observatory.OutboundStatus{OutboundTag: "node-a", Alive: false, LastTryTime: 120, LastSeenTime: 110}
+          +	if got := s.filterHealthSnapshots(candidates, status); len(got) != 1 {
+          +		t.Fatal("missed success should reset failure count")
+          +	}
+          +	status["node-a"] = &observatory.OutboundStatus{OutboundTag: "node-a", Alive: false, LastTryTime: 135, LastSeenTime: 110}
+          +	if got := s.filterHealthSnapshots(candidates, status); len(got) != 0 {
+          +		t.Fatal("two consecutive failures should exclude")
+          +	}
+          +}
+          +
+          +func TestWRRHealthDebounceFirstFailureAndMissingProbeIdentity(t *testing.T) {
+          +	s, err := NewWeightedRoundRobinStrategy(nil, "node-a")
+          +	if err != nil {
+          +		t.Fatal(err)
+          +	}
+          +	candidates := []string{"node-a"}
+          +	status := map[string]*observatory.OutboundStatus{"node-a": healthStatus("node-a", false, 0)}
+          +	for i := 0; i < 50; i++ {
+          +		if got := s.filterHealthSnapshots(candidates, status); len(got) != 1 {
+          +			t.Fatal("zero-time failure excluded node")
+          +		}
+          +	}
+          +	status["node-a"] = healthStatus("node-a", false, 101)
+          +	if got := s.filterHealthSnapshots(candidates, status); len(got) != 1 {
+          +		t.Fatal("first new failure excluded node")
+          +	}
+          +	status["node-a"] = healthStatus("node-a", false, 116)
+          +	if got := s.filterHealthSnapshots(candidates, status); len(got) != 0 {
+          +		t.Fatal("second new failure did not exclude node")
+          +	}
+          +	status["node-a"] = healthStatus("node-a", true, 0)
+          +	if got := s.filterHealthSnapshots(candidates, status); len(got) != 0 {
+          +		t.Fatal("unidentified stale success recovered node")
+          +	}
+          +	status = map[string]*observatory.OutboundStatus{} // observer has no data
+          +	if got := s.filterHealthSnapshots(candidates, status); len(got) != 1 {
+          +		t.Fatal("unknown candidate must remain eligible")
+          +	}
+          +}
+          +
+          +func TestWRRHealthDebounceReaddAndProxyFallback(t *testing.T) {
+          +	s, err := NewWeightedRoundRobinStrategy(nil, "node-a")
+          +	if err != nil {
+          +		t.Fatal(err)
+          +	}
+          +	status := map[string]*observatory.OutboundStatus{"node-a": healthStatus("node-a", false, 101)}
+          +	s.filterHealthSnapshots([]string{"node-a"}, status)
+          +	status["node-a"] = healthStatus("node-a", false, 116)
+          +	if got := s.filterHealthSnapshots([]string{"node-a"}, status); len(got) != 0 {
+          +		t.Fatal("node should be excluded")
+          +	}
+          +	// The calling balancer uses the Proxy-only fallbackTag when PickOutbound
+          +	// receives zero eligible nodes; this patch does not add DIRECT fallback.
+          +	s.filterHealthSnapshots([]string{"node-b"}, map[string]*observatory.OutboundStatus{})
+          +	if got := s.filterHealthSnapshots([]string{"node-a"}, status); len(got) != 1 {
+          +		t.Fatal("re-added node inherited old failure history")
+          +	}
+          +}
+          +
+          +func TestWRRHealthDebounceConcurrentReaders(t *testing.T) {
+          +	s, err := NewWeightedRoundRobinStrategy(nil, "node-a")
+          +	if err != nil {
+          +		t.Fatal(err)
+          +	}
+          +	status := map[string]*observatory.OutboundStatus{"node-a": healthStatus("node-a", false, 101)}
+          +	var wg sync.WaitGroup
+          +	for i := 0; i < 120; i++ {
+          +		wg.Add(1)
+          +		go func() { defer wg.Done(); s.filterHealthSnapshots([]string{"node-a"}, status) }()
+          +	}
+          +	wg.Wait()
+          +	if got := s.filterHealthSnapshots([]string{"node-a"}, status); len(got) != 1 {
+          +		t.Fatal("same probe was double counted")
+          +	}
+          +	status["node-a"] = healthStatus("node-a", false, 116)
+          +	if got := s.filterHealthSnapshots([]string{"node-a"}, status); len(got) != 0 {
+          +		t.Fatal("independent second failure was not counted")
+          +	}
+          +}
+          diff --git a/app/observatory/observer.go b/app/observatory/observer.go
+          --- a/app/observatory/observer.go
+          +++ b/app/observatory/observer.go
+          @@ -39,7 +39,11 @@
+           }
+           
+           func (o *Observer) GetObservation(ctx context.Context) (proto.Message, error) {
+          -	return &ObservationResult{Status: o.status}, nil
+          +	// Observatory probe writes are protected by statusLock. Return a clone so
+          +	// callers cannot race with updates or mutate the shared health report.
+          +	o.statusLock.Lock()
+          +	defer o.statusLock.Unlock()
+          +	return proto.Clone(&ObservationResult{Status: o.status}), nil
+           }
+           
+           func (o *Observer) Type() interface{} {
+          diff --git a/app/observatory/observer_snapshot_test.go b/app/observatory/observer_snapshot_test.go
+          new file mode 100644
+          --- /dev/null
+          +++ b/app/observatory/observer_snapshot_test.go
+          @@ -0,0 +1,69 @@
+          +package observatory
+          +
+          +import (
+          +	"context"
+          +	"sync"
+          +	"testing"
+          +)
+          +
+          +// An exported report must not alias Observer's mutable backing slice or
+          +// OutboundStatus protobuf pointers.
+          +func TestObserverObservationReadSnapshot(t *testing.T) {
+          +	o := &Observer{status: []*OutboundStatus{{OutboundTag: "node-a", Alive: true, LastTryTime: 100, LastSeenTime: 100}}}
+          +	got, err := o.GetObservation(context.Background())
+          +	if err != nil {
+          +		t.Fatal(err)
+          +	}
+          +	snapshot := got.(*ObservationResult)
+          +	if len(snapshot.Status) != 1 {
+          +		t.Fatalf("status count: %d", len(snapshot.Status))
+          +	}
+          +	if snapshot.Status[0] == o.status[0] {
+          +		t.Fatal("status pointer leaked to reader")
+          +	}
+          +	if &snapshot.Status[0] == &o.status[0] {
+          +		t.Fatal("slice backing array leaked to reader")
+          +	}
+          +	o.statusLock.Lock()
+          +	o.status[0].Alive = false
+          +	o.status[0].LastTryTime = 200
+          +	o.status[0].LastSeenTime = 100
+          +	o.status[0].LastErrorReason = "probe failed"
+          +	o.status = append(o.status, &OutboundStatus{OutboundTag: "node-b"})
+          +	o.statusLock.Unlock()
+          +	if !snapshot.Status[0].Alive || snapshot.Status[0].LastTryTime != 100 || len(snapshot.Status) != 1 {
+          +		t.Fatalf("snapshot was mutated: %#v", snapshot)
+          +	}
+          +}
+          +
+          +// With the old implementation, this test is expected to report a race between
+          +// the probe's locked writes and callers reading the returned live pointers.
+          +func TestObserverObservationConcurrentReadersAndProbeUpdates(t *testing.T) {
+          +	o := &Observer{status: []*OutboundStatus{{OutboundTag: "node-a", Alive: true, LastTryTime: 1}}}
+          +	var wg sync.WaitGroup
+          +	wg.Add(1)
+          +	go func() {
+          +		defer wg.Done()
+          +		for i := 0; i < 2000; i++ {
+          +			o.statusLock.Lock()
+          +			o.status[0].Alive = (i%2 == 0)
+          +			o.status[0].LastTryTime = int64(i + 2)
+          +			o.status[0].LastErrorReason = "changing"
+          +			o.statusLock.Unlock()
+          +		}
+          +	}()
+          +	for i := 0; i < 2000; i++ {
+          +		report, err := o.GetObservation(context.Background())
+          +		if err != nil {
+          +			t.Fatal(err)
+          +		}
+          +		result := report.(*ObservationResult)
+          +		if len(result.Status) != 1 {
+          +			t.Fatalf("status count: %d", len(result.Status))
+          +		}
+          +		_ = result.Status[0].Alive
+          +		_ = result.Status[0].LastTryTime
+          +		_ = result.Status[0].LastErrorReason
+          +	}
+          +	wg.Wait()
+          +}
+          WRB_R517_PATCH
+
+          git -C xray-core apply --check /tmp/r517-health.patch
+          git -C xray-core apply /tmp/r517-health.patch
+          (
+            cd xray-core
+            gofmt -w app/router/strategy_weightedroundrobin.go \
+              app/router/strategy_weightedroundrobin_test.go \
+              app/observatory/observer.go \
+              app/observatory/observer_snapshot_test.go
+            git add -N app/observatory/observer_snapshot_test.go
+            git diff --check
+            grep -q 'filterHealthSnapshots' app/router/strategy_weightedroundrobin.go
+            grep -q 'proto.Clone' app/observatory/observer.go
+          )
+          echo 'R5.1.7 WRR + Observatory fixes applied; originals untouched.'
+
+      # ======================================================
+      # 5. Apply AnyTLS implementation
+      # ======================================================
+
+      - name: Add AnyTLS to WRR-patched Xray
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Applying AnyTLS patch..."
+
+          test -f anytls-source/infra/conf/anytls.go
+          test -f anytls-source/proxy/anytls/config.pb.go
+
+          if [[ -e xray-core/proxy/anytls || -e xray-core/infra/conf/anytls.go ]]; then
+            echo "ERROR: Xray already contains AnyTLS."
+            exit 1
+          fi
+
+          cp -a \
+            anytls-source/proxy/anytls \
+            xray-core/proxy/anytls
+
+          cp \
+            anytls-source/infra/conf/anytls.go \
+            xray-core/infra/conf/anytls.go
+
+          python3 - <<'PY'
+          from pathlib import Path
+
+          # Register AnyTLS inbound and outbound.
+          config = Path('xray-core/infra/conf/xray.go')
+
+          text = config.read_text(encoding='utf-8')
+
+          edits = [
+              (
+                  'inboundConfigLoader = NewJSONConfigLoader(ConfigCreatorCache{',
+                  '\n\t\t"anytls": func() interface{} { return new(AnyTLSServerConfig) },',
+              ),
+              (
+                  'outboundConfigLoader = NewJSONConfigLoader(ConfigCreatorCache{',
+                  '\n\t\t"anytls": func() interface{} { return new(AnyTLSClientConfig) },',
+              ),
+          ]
+
+          for anchor, addition in edits:
+              if text.count(anchor) != 1:
+                  raise SystemExit(
+                      f'ERROR: Xray registration anchor changed: {anchor}'
+                  )
+
+              text = text.replace(anchor, anchor + addition, 1)
+
+          config.write_text(text, encoding='utf-8')
+
+          # Register the AnyTLS runtime implementation.
+          imports = Path('xray-core/main/distro/all/all.go')
+
+          text = imports.read_text(encoding='utf-8')
+
+          anchor = '_ "github.com/xtls/xray-core/proxy/blackhole"'
+
+          if text.count(anchor) != 1:
+              raise SystemExit(
+                  'ERROR: Xray distro import anchor changed'
+              )
+
+          text = text.replace(
+              anchor,
+              '_ "github.com/xtls/xray-core/proxy/anytls"\n\t' + anchor,
+              1
+          )
+
+          imports.write_text(text, encoding='utf-8')
+          PY
+
+          cd xray-core
+
+          gofmt -w \
+            infra/conf/xray.go \
+            infra/conf/anytls.go \
+            main/distro/all/all.go \
+            proxy/anytls/*.go
+
+          git add -N infra/conf/anytls.go proxy/anytls
+
+          git diff --check
+
+          echo "AnyTLS source files applied."
+          git diff --stat
+
+      # ======================================================
+      # 5b. Fix upstream unreachable legacy Reverse code
+      # This is present in the pinned Xray source and makes
+      # 'go vet ./infra/conf' fail even though builds succeed.
+      # Keep the original rejection behavior unchanged.
+      # ======================================================
+
+      - name: Fix upstream legacy Reverse unreachable code (go vet)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYFIX'
+          from pathlib import Path
+
+          path = Path('xray-core/infra/conf/xray.go')
+          source = path.read_text(encoding='utf-8')
+          original = (
+              '\tif c.Reverse != nil {\n'
+              '\t\treturn nil, errors.PrintRemovedFeatureError(`"legacy reverse"`, `"VLESS Reverse Proxy"`)\n'
+              '\t\tr, err := c.Reverse.Build()\n'
+              '\t\tif err != nil {\n'
+              '\t\t\treturn nil, errors.New("failed to build reverse configuration").Base(err)\n'
+              '\t\t}\n'
+              '\t\tconfig.App = append(config.App, serial.ToTypedMessage(r))\n'
+              '\t}\n'
+          )
+          corrected = (
+              '\tif c.Reverse != nil {\n'
+              '\t\treturn nil, errors.PrintRemovedFeatureError(`"legacy reverse"`, `"VLESS Reverse Proxy"`)\n'
+              '\t}\n'
+          )
+          if source.count(original) == 1:
+              path.write_text(source.replace(original, corrected, 1), encoding='utf-8')
+              print('Removed unreachable code after legacy Reverse rejection.')
+          elif source.count(corrected) == 1 and 'r, err := c.Reverse.Build()' not in source:
+              print('Already fixed by upstream; no change required.')
+          else:
+              raise SystemExit('ERROR: unexpected Xray Reverse block; refuse unsafe replacement')
+          PYFIX
+          ( cd xray-core && gofmt -w infra/conf/xray.go && git diff --check )
+
+      # ======================================================
+      # 6. Setup Go
+      # ======================================================
+
+      - name: Set up Go from Xray go.mod
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: xray-core/go.mod
+          cache: true
+          cache-dependency-path: xray-core/go.sum
+
+      - name: Apply R5.1.8 probe budget and passive diagnostics (inline)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'R518PY'
+          from pathlib import Path
+          root = Path('xray-core')
+          def edit(name, old, new):
+              p = root / name
+              s = p.read_text(encoding='utf-8')
+              if s.count(old) != 1:
+                  raise SystemExit('R518 anchor mismatch: ' + name + ' ' + old[:100])
+              p.write_text(s.replace(old, new, 1), encoding='utf-8')
+          def write(name, content):
+              p = root / name
+              if p.exists() and name != 'app/observatory/explainErrors.go':
+                  raise SystemExit('R518 unexpectedly existing file: ' + name)
+              p.write_text(content, encoding='utf-8')
+          edit("app/observatory/config.proto", "  bool enable_concurrency = 5;", "  bool enable_concurrency = 5;\n\n  // Total probe budget in nanoseconds; zero selects the R518 default.\n  int64 probe_timeout = 6;")
+          edit("infra/conf/observatory.go", "import (\n", "import (\n\t\"time\"\n")
+          edit("infra/conf/observatory.go", "\tProbeInterval     duration.Duration `json:\"probeInterval\"`", "\tProbeInterval     duration.Duration `json:\"probeInterval\"`\n\tProbeTimeout      *duration.Duration `json:\"probeTimeout,omitempty\"`")
+          edit("infra/conf/observatory.go", "\treturn &observatory.Config{SubjectSelector: o.SubjectSelector, ProbeUrl: o.ProbeURL, ProbeInterval: int64(o.ProbeInterval), EnableConcurrency: o.EnableConcurrency}, nil", "\tvar timeout time.Duration\n\tif o.ProbeTimeout != nil {\n\t\ttimeout = time.Duration(*o.ProbeTimeout)\n\t\tif timeout < time.Second || timeout > time.Minute { return nil, errors.New(\"observatory probeTimeout must be between 1s and 60s\") }\n\t}\n\treturn &observatory.Config{SubjectSelector: o.SubjectSelector, ProbeUrl: o.ProbeURL, ProbeInterval: int64(o.ProbeInterval), EnableConcurrency: o.EnableConcurrency, ProbeTimeout: int64(timeout)}, nil")
+          edit("app/observatory/observer.go", "\t\"net/http\"\n", "\t\"net/http\"\n\t\"net/http/httptrace\"\n\t\"crypto/tls\"\n\t\"fmt\"\n\t\"sync/atomic\"\n")
+          edit("app/observatory/observer.go", "\t\"github.com/xtls/xray-core/common/task\"\n", "")
+          edit("app/observatory/observer.go", "func (o *Observer) probe(outbound string) ProbeResult {\n\terrorCollectorForRequest := newErrorCollector()", "func (o *Observer) probe(outbound string) ProbeResult {\n\ttimeout := r518ProbeTimeout(o.config)\n\tprobeCtx, cancel := context.WithTimeout(o.ctx, timeout)\n\tdefer cancel()\n\tstartTime := time.Now()\n\terrorCollectorForRequest := newErrorCollector()\n\tvar phase atomic.Int32\n\ttrace := &httptrace.ClientTrace{\n\t\tTLSHandshakeStart: func() { phase.Store(1) },\n\t\tTLSHandshakeDone: func(_ tls.ConnectionState, err error) { if err == nil { phase.Store(2) } },\n\t\tGotConn: func(httptrace.GotConnInfo) { phase.Store(2) },\n\t\tWroteRequest: func(info httptrace.WroteRequestInfo) { if info.Err == nil { phase.Store(3) } },\n\t}")
+          edit("app/observatory/observer.go", "\t\t\tvar connection net.Conn\n\t\t\ttaskErr := task.Run(ctx, func() error {\n\t\t\t\t// MUST use Xray's built in context system\n\t\t\t\tdest, err := v2net.ParseDestination(network + \":\" + addr)\n\t\t\t\tif err != nil {\n\t\t\t\t\treturn errors.New(\"cannot understand address\").Base(err)\n\t\t\t\t}\n\t\t\t\ttrackedCtx := session.TrackedConnectionError(o.ctx, errorCollectorForRequest)\n\t\t\t\tconn, err := tagged.Dialer(trackedCtx, o.dispatcher, dest, outbound)\n\t\t\t\tif err != nil {\n\t\t\t\t\treturn errors.New(\"cannot dial remote address \", dest).Base(err)\n\t\t\t\t}\n\t\t\t\tconnection = conn\n\t\t\t\treturn nil\n\t\t\t})\n\t\t\tif taskErr != nil {\n\t\t\t\treturn nil, errors.New(\"cannot finish connection\").Base(taskErr)\n\t\t\t}\n\t\t\treturn connection, nil", "\t\t\tif err := ctx.Err(); err != nil { return nil, err }\n\t\t\tdest, err := v2net.ParseDestination(network + \":\" + addr)\n\t\t\tif err != nil { return nil, errors.New(\"cannot understand address\").Base(err) }\n\t\t\ttrackedCtx := session.TrackedConnectionError(probeCtx, errorCollectorForRequest)\n\t\t\tconn, err := tagged.Dialer(trackedCtx, o.dispatcher, dest, outbound)\n\t\t\tif err != nil { return nil, errors.New(\"cannot dial remote address \", dest).Base(err) }\n\t\t\t// cnc.Conn deadlines are no-ops. Explicitly close on probe cancellation.\n\t\t\twrapped := &r518ProbeConn{Conn: conn}\n\t\t\tcontext.AfterFunc(probeCtx, func() { _ = wrapped.Close() })\n\t\t\tif err := probeCtx.Err(); err != nil { _ = wrapped.Close(); return nil, err }\n\t\t\treturn wrapped, nil")
+          edit("app/observatory/observer.go", "TLSHandshakeTimeout: time.Second * 5,", "TLSHandshakeTimeout: timeout,\n\t\tDisableKeepAlives: true,")
+          edit("app/observatory/observer.go", "Timeout: time.Second * 5,", "Timeout: timeout,")
+          edit("app/observatory/observer.go", "\tvar GETTime time.Duration\n\terr := task.Run(o.ctx, func() error {\n\t\tstartTime := time.Now()\n\t\tprobeURL := \"https://www.google.com/generate_204\"\n\t\tif o.config.ProbeUrl != \"\" {\n\t\t\tprobeURL = o.config.ProbeUrl\n\t\t}\n\t\treq, _ := http.NewRequest(http.MethodGet, probeURL, nil)\n\t\tutils.TryDefaultHeadersWith(req.Header, \"nav\")\n\t\tresponse, err := httpClient.Do(req)\n\t\tif err != nil {\n\t\t\treturn errors.New(\"outbound failed to relay connection\").Base(err)\n\t\t}\n\t\tif response.Body != nil {\n\t\t\tresponse.Body.Close()\n\t\t}\n\t\tendTime := time.Now()\n\t\tGETTime = endTime.Sub(startTime)\n\t\treturn nil\n\t})\n\tif err != nil {\n\t\terrorMessage := \"the outbound \" + outbound + \" is dead: GET request failed:\" + err.Error() + \"with outbound handler report underlying connection failed\"\n\t\terrors.LogInfoInner(o.ctx, errorCollectorForRequest.UnderlyingError(), errorMessage)\n\t\treturn ProbeResult{Alive: false, LastErrorReason: errorMessage}\n\t}\n\terrors.LogInfo(o.ctx, \"the outbound \", outbound, \" is alive:\", GETTime.Seconds())\n\treturn ProbeResult{Alive: true, Delay: GETTime.Milliseconds()}", "\tdefer httpTransport.CloseIdleConnections()\n\tprobeURL := \"https://www.google.com/generate_204\"\n\tif o.config.ProbeUrl != \"\" { probeURL = o.config.ProbeUrl }\n\treq, err := http.NewRequestWithContext(httptrace.WithClientTrace(probeCtx, trace), http.MethodGet, probeURL, nil)\n\tif err == nil {\n\t\tutils.TryDefaultHeadersWith(req.Header, \"nav\")\n\t\tvar response *http.Response\n\t\tresponse, err = httpClient.Do(req)\n\t\tif response != nil && response.Body != nil { _ = response.Body.Close() }\n\t}\n\telapsed := time.Since(startTime)\n\tif err != nil {\n\t\tstage := [...]string{\"dispatch_or_connect\", \"tls_handshake\", \"request_write\", \"response_headers\"}[phase.Load()]\n\t\tunderlying := errorCollectorForRequest.report()\n\t\terrorMessage := fmt.Sprintf(\"the outbound %s probe failed: phase=%s elapsed_ms=%d timeout_ms=%d: %s\", outbound, stage, elapsed.Milliseconds(), timeout.Milliseconds(), err.Error())\n\t\tif underlying != \"\" { errorMessage += \"; underlying=\" + underlying }\n\t\terrors.LogInfo(o.ctx, errorMessage)\n\t\treturn ProbeResult{Alive: false, LastErrorReason: errorMessage}\n\t}\n\terrors.LogInfo(o.ctx, \"the outbound \", outbound, \" is alive:\", elapsed.Seconds())\n\treturn ProbeResult{Alive: true, Delay: elapsed.Milliseconds()}")
+          edit("app/observatory/observer.go", "func New(ctx context.Context, config *Config) (*Observer, error) {\n", "func New(ctx context.Context, config *Config) (*Observer, error) {\n\tif config == nil { return nil, errors.New(\"missing observatory config\") }\n\tif v := time.Duration(config.ProbeTimeout); v != 0 && (v < time.Second || v > time.Minute) { return nil, errors.New(\"observatory probe timeout outside 1s..60s\") }\n")
+          edit("app/router/strategy_weightedroundrobin.go", "\thealthMu    sync.Mutex\n", "\thealthMu    sync.Mutex\n\tr518DecisionMu sync.Mutex\n\tr518Decision *r518WRRDecision\n")
+          edit("app/router/strategy_weightedroundrobin.go", "\tcandidates = s.aliveCandidates(candidates)\n\tif len(candidates) == 0 {\n\t\treturn \"\"\n\t}", "\toriginalCandidates := candidates\n\tcandidates = s.aliveCandidates(candidates)\n\tif len(candidates) == 0 {\n\t\ts.r518RecordDecision(originalCandidates, candidates, nil, \"\")\n\t\treturn \"\"\n\t}")
+          edit("app/router/strategy_weightedroundrobin.go", "\tif selected == \"\" || totalWeight <= 0 {\n\t\ts.mu.Unlock()", "\tif selected == \"\" || totalWeight <= 0 {\n\t\ts.r518RecordDecision(originalCandidates, candidates, active, \"\")\n\t\ts.mu.Unlock()")
+          edit("app/router/strategy_weightedroundrobin.go", "\ts.current[selected] -= totalWeight\n\ts.mu.Unlock()", "\ts.current[selected] -= totalWeight\n\ts.r518RecordDecision(originalCandidates, candidates, active, selected)\n\ts.mu.Unlock()")
+          edit("app/dns/nameserver.go", "\tpolicyID      uint32\n", "\tpolicyID      uint32\n\tr518Stats r518DNSClientStats\n")
+          edit("app/dns/nameserver.go", "\tips, ttl, err := c.server.QueryIP(ctx, domain, option)\n\tcancel()", "\tstarted := time.Now()\n\tips, ttl, err := c.server.QueryIP(ctx, domain, option)\n\tctxErr := ctx.Err()\n\tcancel()\n\tc.r518Stats.record(time.Since(started), len(ips), err, ctxErr)")
+          edit("app/dispatcher/default.go", "\tfdns   dns.FakeDNSEngine\n", "\tfdns   dns.FakeDNSEngine\n\tr518DNSRoutes r518DNSDispatchStats\n")
+          edit("app/dispatcher/default.go", "\tif accessMessage := log.AccessMessageFromContext(ctx); accessMessage != nil {\n\t\tif tag := handler.Tag(); tag != \"\" {", "\tif accessMessage := log.AccessMessageFromContext(ctx); accessMessage != nil {\n\t\tif origin, ok := accessMessage.From.(string); ok && origin == \"DNS\" { d.r518DNSRoutes.record(inTag, handler.Tag()) }\n\t\tif tag := handler.Tag(); tag != \"\" {")
+          edit("app/metrics/metrics.go", "\t\"github.com/xtls/xray-core/features/extension\"\n", "\t\"github.com/xtls/xray-core/features/extension\"\n\t\"github.com/xtls/xray-core/features/routing\"\n\t\"github.com/xtls/xray-core/features/dns\"\n")
+          edit("app/metrics/metrics.go", "\tvars[\"observatory\"] = marshalJSON(p.observatoryStatus())", "\tvars[\"observatory\"] = marshalJSON(p.observatoryStatus())\n\tinstance := core.MustFromContext(p.ctx)\n\tif f, ok := instance.GetFeature(routing.RouterType()).(interface{ WRBR518WRRStatus() interface{} }); ok { vars[\"wrb_wrr_last_decision\"] = marshalJSON(f.WRBR518WRRStatus()) }\n\tif f, ok := instance.GetFeature(dns.ClientType()).(interface{ WRBR518DNSStatus() interface{} }); ok { vars[\"wrb_dns_client_status\"] = marshalJSON(f.WRBR518DNSStatus()) }\n\tif f, ok := instance.GetFeature(routing.DispatcherType()).(interface{ WRBR518DNSRoutes() interface{} }); ok { vars[\"wrb_dns_dispatch_routes\"] = marshalJSON(f.WRBR518DNSRoutes()) }")
+          write("app/observatory/explainErrors.go", "package observatory\nimport (\n \"sync\"\n \"github.com/xtls/xray-core/common/errors\"\n)\n// Store bounded immutable diagnostic text, not mutable error chains.\ntype errorCollector struct { mu sync.Mutex; last string }\nfunc newErrorCollector() *errorCollector { return &errorCollector{} }\nfunc (e *errorCollector) SubmitError(err error) {\n if err == nil { return }\n msg := err.Error()\n if len(msg)>1024 { msg=msg[:1024] }\n e.mu.Lock();e.last=msg;e.mu.Unlock()\n}\nfunc (e *errorCollector) report() string { e.mu.Lock();defer e.mu.Unlock();return e.last }\nfunc (e *errorCollector) UnderlyingError() error { if v:=e.report();v!=\"\" {return errors.New(v)};return errors.New(\"failed to produce report\") }\n")
+          write("app/observatory/wrb_r518.go", "package observatory\nimport (\"net\";\"sync\";\"time\")\nfunc r518ProbeTimeout(c *Config) time.Duration {\n if c!=nil && c.ProbeTimeout!=0 {return time.Duration(c.ProbeTimeout)}\n return 10*time.Second\n}\ntype r518ProbeConn struct {net.Conn; once sync.Once; err error}\nfunc(c *r518ProbeConn)Close()error{c.once.Do(func(){c.err=c.Conn.Close()});return c.err}\n")
+          write("app/router/wrb_r518_diag.go", "package router\nimport (\"slices\";\"time\")\n// Read-only snapshot of an actual past WRR evaluation; not a prediction.\ntype r518WRRDecision struct {\n AtMS int64 `json:\"at_unix_ms\"`\n Candidates []string `json:\"candidates\"`\n HealthEligible []string `json:\"health_eligible\"`\n Eligible []string `json:\"eligible\"`\n Selected string `json:\"selected\"`\n}\nfunc(s *WeightedRoundRobinStrategy)r518RecordDecision(before,after []string,active map[string]struct{},selected string){\n s.r518DecisionMu.Lock();defer s.r518DecisionMu.Unlock()\n if s.r518Decision==nil{s.r518Decision=&r518WRRDecision{}}\n v:=s.r518Decision;v.AtMS=time.Now().UnixMilli()\n if !slices.Equal(v.Candidates,before){v.Candidates=slices.Clone(before)}\n if !slices.Equal(v.HealthEligible,after){v.HealthEligible=slices.Clone(after)}\n v.Eligible=v.Eligible[:0]\n for _,tag:=range after{if _,ok:=active[tag];ok{v.Eligible=append(v.Eligible,tag)}}\n v.Selected=selected\n}\nfunc(s *WeightedRoundRobinStrategy)r518Snapshot()*r518WRRDecision{\n s.r518DecisionMu.Lock();defer s.r518DecisionMu.Unlock()\n if s.r518Decision==nil{return nil}\n v:=*s.r518Decision;v.Candidates=slices.Clone(v.Candidates);v.HealthEligible=slices.Clone(v.HealthEligible);v.Eligible=slices.Clone(v.Eligible)\n return &v\n}\nfunc(r *Router)WRBR518WRRStatus()interface{}{\n result:=map[string]interface{}{}\n if b:=r.balancers.Load();b!=nil{for tag,balancer:=range *b{\n  if s,ok:=balancer.strategy.(*WeightedRoundRobinStrategy);ok{result[tag]=map[string]interface{}{\"last_evaluation\":s.r518Snapshot(),\"fallback_tag\":balancer.fallbackTag,\"current_override_tag\":balancer.override.Get(),\"scope\":\"last_actual_wrr_evaluation_not_current_prediction\"}}\n }}\n return result\n}\n")
+          write("app/dns/wrb_r518_diag.go", "package dns\nimport(\"context\";\"errors\";\"sync\";\"time\";fdns \"github.com/xtls/xray-core/features/dns\")\ntype r518DNSClientView struct{\n Total uint64 `json:\"total\"`\n Success uint64 `json:\"success\"`\n Empty uint64 `json:\"empty\"`\n Deadline uint64 `json:\"deadline\"`\n Canceled uint64 `json:\"canceled\"`\n OtherError uint64 `json:\"other_error\"`\n Last string `json:\"last_outcome\"`\n LastMS int64 `json:\"last_duration_ms\"`\n AtMS int64 `json:\"last_at_unix_ms\"`\n}\ntype r518DNSClientStats struct{mu sync.Mutex;v r518DNSClientView}\nfunc(s *r518DNSClientStats)record(elapsed time.Duration,records int,err,ctxErr error){\n s.mu.Lock();defer s.mu.Unlock();v:=&s.v;v.Total++\n switch{\n case err==nil&&records>0:v.Success++;v.Last=\"answer\"\n case errors.Is(err,context.DeadlineExceeded)||errors.Is(ctxErr,context.DeadlineExceeded):v.Deadline++;v.Last=\"deadline\"\n case errors.Is(err,context.Canceled)||errors.Is(ctxErr,context.Canceled):v.Canceled++;v.Last=\"canceled\"\n case err==nil||errors.Is(err,fdns.ErrEmptyResponse):v.Empty++;v.Last=\"empty\"\n default:v.OtherError++;v.Last=\"other_error\"\n }\n v.LastMS=elapsed.Milliseconds();v.AtMS=time.Now().UnixMilli()\n}\nfunc(s *r518DNSClientStats)snapshot()r518DNSClientView{s.mu.Lock();defer s.mu.Unlock();return s.v}\nfunc(d *DNS)WRBR518DNSStatus()interface{}{\n result:=make([]map[string]interface{},0,len(d.clients))\n for i,c:=range d.clients{result=append(result,map[string]interface{}{\"index\":i,\"tag\":c.tag,\"timeout_ms\":c.timeoutMs.Milliseconds(),\"scope\":\"resolver_call_including_cache_before_ip_filters\",\"result\":c.r518Stats.snapshot()})}\n return result\n}\n")
+          write("app/dispatcher/wrb_r518_diag.go", "package dispatcher\nimport(\"sync\";\"time\")\ntype r518DNSRoute struct{\n Tag string `json:\"dns_tag\"`\n Outbound string `json:\"outbound_tag\"`\n Count uint64 `json:\"dispatches\"`\n LastMS int64 `json:\"last_at_unix_ms\"`\n}\ntype r518DNSDispatchStats struct{mu sync.Mutex;rows map[[2]string]r518DNSRoute;dropped uint64}\nfunc(s *r518DNSDispatchStats)record(tag,out string){\n s.mu.Lock();defer s.mu.Unlock()\n if s.rows==nil{s.rows=make(map[[2]string]r518DNSRoute)}\n k:=[2]string{tag,out};v,ok:=s.rows[k]\n if !ok&&len(s.rows)>=1024{s.dropped++;return}\n v.Tag=tag;v.Outbound=out;v.Count++;v.LastMS=time.Now().UnixMilli();s.rows[k]=v\n}\nfunc(d *DefaultDispatcher)WRBR518DNSRoutes()interface{}{\n s:=&d.r518DNSRoutes;s.mu.Lock();defer s.mu.Unlock()\n rows:=make([]r518DNSRoute,0,len(s.rows));for _,v:=range s.rows{rows=append(rows,v)}\n return map[string]interface{}{\"scope\":\"actual_dns_transport_dispatch_not_per_query_success\",\"rows\":rows,\"untracked_dispatches\":s.dropped}\n}\n")
+          write("app/observatory/wrb_r518_test.go", "package observatory\nimport(\"context\";\"net\";\"net/http\";\"net/http/httptest\";\"testing\";\"time\";v2net \"github.com/xtls/xray-core/common/net\";\"github.com/xtls/xray-core/features/routing\";\"github.com/xtls/xray-core/transport/internet/tagged\")\nfunc TestR518ProbeBudget(t *testing.T){\n if r518ProbeTimeout(&Config{})!=10*time.Second{t.Fatal(\"default\")}\n old:=tagged.Dialer;defer func(){tagged.Dialer=old}()\n tagged.Dialer=func(ctx context.Context,_ routing.Dispatcher,dest v2net.Destination,_ string)(net.Conn,error){var d net.Dialer;return d.DialContext(ctx,\"tcp\",dest.NetAddr())}\n srv:=httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){select{case<-r.Context().Done():return;case<-time.After(1200*time.Millisecond):w.WriteHeader(http.StatusNoContent)}}));defer srv.Close()\n o:=&Observer{ctx:context.Background(),config:&Config{ProbeUrl:srv.URL,ProbeTimeout:int64(time.Second)}}\n if got:=o.probe(\"test\");got.Alive||got.LastErrorReason==\"\"{t.Fatalf(\"short timeout: %v\",got)}\n o.config.ProbeTimeout=int64(4*time.Second)\n if got:=o.probe(\"test\");!got.Alive{t.Fatalf(\"long timeout: %v\",got)}\n}\n")
+          write("infra/conf/wrb_r518_observatory_test.go", "package conf\nimport(\"encoding/json\";\"testing\";\"time\";\"github.com/xtls/xray-core/app/observatory\";\"google.golang.org/protobuf/proto\")\nfunc TestR518ProbeTimeoutJSON(t *testing.T){\n for _,tc:=range []struct{json string;want int64;bad bool}{\n {`{}`,0,false},{`{\"probeTimeout\":\"10s\"}`,int64(10*time.Second),false},{`{\"probeTimeout\":\"1s\"}`,int64(time.Second),false},{`{\"probeTimeout\":\"60s\"}`,int64(time.Minute),false},{`{\"probeTimeout\":\"0s\"}`,0,true},{`{\"probeTimeout\":\"61s\"}`,0,true},\n }{\n var c ObservatoryConfig;if err:=json.Unmarshal([]byte(tc.json),&c);err!=nil{t.Fatal(err)}\n m,err:=c.Build();if (err!=nil)!=tc.bad{t.Fatalf(\"%s: %v\",tc.json,err)};if err!=nil{continue}\n b,err:=proto.Marshal(m);if err!=nil{t.Fatal(err)}\n var out observatory.Config;if err:=proto.Unmarshal(b,&out);err!=nil||out.ProbeTimeout!=tc.want{t.Fatalf(\"roundtrip: %v, %v\",out.ProbeTimeout,err)}\n }\n}\n")
+          write("app/router/wrb_r518_diag_test.go", "package router\nimport(\"testing\";\"reflect\")\nfunc TestR518DecisionIsReadOnly(t *testing.T){\n s,err:=NewWeightedRoundRobinStrategy(&StrategyLeastLoadConfig{Costs:[]*StrategyWeight{{Match:\"disabled\",Value:0}}},\"\");if err!=nil{t.Fatal(err)}\n if s.r518Snapshot()!=nil{t.Fatal(\"fabricated observation\")}\n got:=s.PickOutbound([]string{\"node\",\"disabled\"});v:=s.r518Snapshot()\n if got!=\"node\"||v.Selected!=got||!reflect.DeepEqual(v.Eligible,[]string{\"node\"}){t.Fatalf(\"%+v\",v)}\n v.Eligible[0]=\"corrupt\";if s.r518Snapshot().Eligible[0]!=\"node\"{t.Fatal(\"mutable snapshot\")}\n}\n")
+          write("app/dns/wrb_r518_diag_test.go", "package dns\nimport(\"context\";\"testing\";\"time\";fdns \"github.com/xtls/xray-core/features/dns\")\nfunc TestR518DNSOutcome(t *testing.T){var s r518DNSClientStats;s.record(time.Second,0,fdns.ErrEmptyResponse,context.DeadlineExceeded);s.record(time.Second,0,fdns.ErrEmptyResponse,nil);s.record(time.Second,1,nil,nil);v:=s.snapshot();if v.Total!=3||v.Deadline!=1||v.Empty!=1||v.Success!=1{t.Fatalf(\"%+v\",v)}}\n")
+          write("app/dispatcher/wrb_r518_diag_test.go", "package dispatcher\nimport \"testing\"\nfunc TestR518DNSDispatch(t *testing.T){var s r518DNSDispatchStats;s.record(\"dns\",\"a\");s.record(\"dns\",\"b\");s.record(\"dns\",\"a\");if s.rows[[2]string{\"dns\",\"a\"}].Count!=2||s.rows[[2]string{\"dns\",\"b\"}].Count!=1{t.Fatal(s.rows)}}\n")
+          R518PY
+          if ! command -v protoc >/dev/null; then
+            sudo apt-get -qq update
+            sudo apt-get install -y protobuf-compiler
+          fi
+          protoc --version
+          cd xray-core
+          go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12
+          export PATH="$(go env GOPATH)/bin:$PATH"
+          protoc --go_out=. --go_opt=paths=source_relative app/observatory/config.proto
+          gofmt -w app/observatory/observer.go app/observatory/explainErrors.go app/observatory/wrb_r518*.go infra/conf/observatory.go infra/conf/wrb_r518*.go app/router/strategy_weightedroundrobin.go app/router/wrb_r518*.go app/dns/nameserver.go app/dns/wrb_r518*.go app/dispatcher/default.go app/dispatcher/wrb_r518*.go app/metrics/metrics.go
+          git add -N app/observatory/wrb_r518*.go infra/conf/wrb_r518*.go app/router/wrb_r518*.go app/dns/wrb_r518*.go app/dispatcher/wrb_r518*.go
+          git diff --check
+          git diff -- app/observatory infra/conf/observatory.go infra/conf/wrb_r518_observatory_test.go app/router app/dns app/dispatcher app/metrics > "$GITHUB_WORKSPACE/r518-effective.patch"
+          test -s "$GITHUB_WORKSPACE/r518-effective.patch"
+          sha256sum "$GITHUB_WORKSPACE/r518-effective.patch"
+
+      # ======================================================
+      # 7. Download GeoData and run Go tests
+      #
+      # V5 FIX:
+      # Xray routing tests require resources/geosite.dat.
+      # Download the official GeoData and verify SHA256.
+      #
+      # Tests run on Linux AMD64 only.
+      # ======================================================
+
+      - name: Download GeoData and test AnyTLS + WRR + routing
+        if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
+        working-directory: xray-core
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "========================================"
+          echo "Downloading official Xray GeoData"
+          echo "========================================"
+
+          mkdir -p resources
+
+          BASE_URL="https://github.com/XTLS/Xray-rules-dat/releases/latest/download"
+
+          # Download GeoSite standard database.
+          curl -fL --retry 3 \
+            "$BASE_URL/geosite.dat" \
+            -o resources/geosite.dat
+
+          curl -fL --retry 3 \
+            "$BASE_URL/geosite.dat.sha256sum" \
+            -o resources/geosite.dat.sha256sum
+
+          # Download GeoIP Lite database.
+          curl -fL --retry 3 \
+            "$BASE_URL/geoip-lite.dat" \
+            -o resources/geoip-lite.dat
+
+          curl -fL --retry 3 \
+            "$BASE_URL/geoip-lite.dat.sha256sum" \
+            -o resources/geoip-lite.dat.sha256sum
+
+          echo "========================================"
+          echo "Verifying GeoData SHA256"
+          echo "========================================"
+
+          (
+            cd resources
+
+            # Verify original filenames first.
+            sha256sum -c geosite.dat.sha256sum
+            sha256sum -c geoip-lite.dat.sha256sum
+
+            # Rename GeoIP Lite to the filename Xray expects.
+            mv geoip-lite.dat geoip.dat
+          )
+
+          test -s resources/geosite.dat
+          test -s resources/geoip.dat
+
+          echo "GeoData download and verification successful."
+
+          ls -lh resources/geosite.dat resources/geoip.dat
+
+          echo "========================================"
+          echo "Downloading Go dependencies"
+          echo "========================================"
+
+          go mod download
+
+          echo "========================================"
+          echo "Testing AnyTLS package"
+          echo "========================================"
+
+          go test ./proxy/anytls -count=1
+
+          echo "========================================"
+          echo "Testing WRR + Selection Stats + routing"
+          echo "========================================"
+
+          go test ./app/router ./app/observatory ./infra/conf -count=1
+          go test ./app/dns ./app/dispatcher ./app/metrics -run '^TestR518' -count=1
+
+          echo "========================================"
+          echo "Race tests: WRR and Observatory"
+          echo "========================================"
+          CGO_ENABLED=1 go test -race ./app/router ./app/observatory -count=1
+          CGO_ENABLED=1 go test -race ./app/dns ./app/dispatcher -run '^TestR518' -count=1
+
+          echo "========================================"
+          echo "Vet: WRR, Observatory, AnyTLS and routing"
+          echo "========================================"
+          go vet ./app/router ./app/observatory ./infra/conf ./proxy/anytls ./app/dns ./app/dispatcher ./app/metrics
+
+          echo "========================================"
+          echo "All Go tests passed"
+          echo "========================================"
+
+      # ======================================================
+      # 8. Build binaries
+      # ======================================================
+
+      - name: Compile Xray with WRR + Stats + AnyTLS
+        if: matrix.goos != 'android'
+        working-directory: xray-core
+        shell: bash
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: '0'
+          XRAY_REF: a52db8f6ed19384dbc91a6f7e2cf4c09fbe7c2ca
+        run: |
+          set -euo pipefail
+
+          echo "Building for $GOOS/$GOARCH"
+
+          mkdir -p dist
+
+          binary="dist/xray-wrr-anytls-r518-${{ matrix.suffix }}${{ matrix.ext }}"
+
+          go build \
+            -trimpath \
+            -buildvcs=false \
+            -ldflags='-s -w -buildid=' \
+            -o "$binary" \
+            ./main
+
+          sha256sum "$binary" > "$binary.sha256"
+
+          # Record source revision information.
+          {
+            echo "upstream_repo=XTLS/Xray-core"
+            echo "upstream_ref=$XRAY_REF"
+            echo "upstream_commit=${{ steps.revisions.outputs.upstream }}"
+
+            echo "anytls_source_repo=ynetlab/Xray-core"
+            echo "anytls_source_commit=0721f9b543a6c20f503c1ac181eeb27d98d808f2"
+
+            echo "wrr_patch=patch-repo/scripts/patch_weighted_balancer_with_stats.py"
+            echo "selection_stats=source_diff_verified"
+            echo "health_debounce=2_independent_failed_probes"
+            echo "core_revision=R5.1.8"
+            echo "probe_timeout_default=10s;config=probeTimeout;bounds=1s..60s"
+            echo "r518_effective_patch_sha256=$(sha256sum ../r518-effective.patch | cut -d ' ' -f 1)"
+            echo "observatory_snapshot=proto_clone_under_status_lock"
+            echo "r517_inline_patch_sha256=$(sha256sum /tmp/r517-health.patch | cut -d ' ' -f 1)"
+
+            echo "wrr_patch_commit=$(git -C ../patch-repo rev-parse HEAD)"
+
+            cat ../wrr-validation.txt
+
+          } > "dist/build-info-${{ matrix.suffix }}.txt"
+
+          echo "Build completed: $binary"
+
+      # ======================================================
+      # 9. Smoke-test AnyTLS configuration
+      # ======================================================
+
+      - name: Smoke-test AnyTLS outbound config
+        if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
+        working-directory: xray-core
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Checking compiled Xray version..."
+
+          dist/xray-wrr-anytls-r518-linux-amd64 version
+          printf '%s\n' '{"outbounds":[{"tag":"node","protocol":"freedom"}],"observatory":{"subjectSelector":["node"],"probeTimeout":"10s","probeInterval":"15s"}}' > /tmp/r518-observer.json
+          dist/xray-wrr-anytls-r518-linux-amd64 run -test -c /tmp/r518-observer.json
+
+          echo "Creating AnyTLS test configuration..."
+
+          cat > /tmp/anytls-client-test.json <<'JSON'
+          {
+            "log": {
+              "loglevel": "warning"
+            },
+            "outbounds": [
+              {
+                "protocol": "anytls",
+                "settings": {
+                  "address": "example.com",
+                  "port": 443,
+                  "password": "ci-test-only-password"
+                },
+                "streamSettings": {
+                  "network": "tcp",
+                  "security": "tls",
+                  "tlsSettings": {
+                    "serverName": "example.com"
+                  }
+                }
+              }
+            ]
+          }
+          JSON
+
+          dist/xray-wrr-anytls-r518-linux-amd64 \
+            run -test \
+            -c /tmp/anytls-client-test.json
+
+          echo "AnyTLS outbound configuration validation passed."
+
+      # ======================================================
+      # 10. Upload artifacts
+      # ======================================================
+
+      - name: Upload platform artifact
+        if: matrix.goos != 'android'
+        uses: actions/upload-artifact@v4
+        with:
+          name: xray-wrr-anytls-r518-${{ matrix.suffix }}-${{ steps.revisions.outputs.upstream_short }}
+          path: |
+            wrr-validation.txt
+            r518-effective.patch
+            xray-core/dist/xray-wrr-anytls-r518-${{ matrix.suffix }}${{ matrix.ext }}
+            xray-core/dist/xray-wrr-anytls-r518-${{ matrix.suffix }}${{ matrix.ext }}.sha256
+            xray-core/dist/build-info-${{ matrix.suffix }}.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Set up JDK for Android AAR
+        if: matrix.goos == 'android'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Provision Android SDK command line tools
+        if: matrix.goos == 'android'
+        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018'
+
+      - name: Build Android R518 AAR using same patched Xray tree
+        if: matrix.goos == 'android'
+        shell: bash
+        run: |
+          set -euo pipefail
+          NDK_VERSION=27.2.12479018
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:?Android SDK missing}}"
+          export ANDROID_HOME="$SDK_ROOT"
+          command -v sdkmanager
+          test -d "$SDK_ROOT/ndk/$NDK_VERSION"
+          export ANDROID_NDK_HOME="$SDK_ROOT/ndk/$NDK_VERSION"
+          export PATH="$(go env GOPATH)/bin:$PATH"
+          go install golang.org/x/mobile/cmd/gomobile@v0.0.0-20261011034528-197770444867
+          go install golang.org/x/mobile/cmd/gobind@v0.0.0-20261011034528-197770444867
+          gomobile init
+          mkdir -p android-bind android-dist
+          cat > android-bind/bridge.go <<'GO_SOURCE'
+          // WRB R518 gomobile adapter. No new Xray patch; bind the existing patched checkout.
+          package libv2ray
+          
+          import (
+           "encoding/json"
+           "errors"
+           "os"
+           "strconv"
+           "strings"
+           "sync"
+           xcore "github.com/xtls/xray-core/core"
+           xserial "github.com/xtls/xray-core/infra/conf/serial"
+           xstats "github.com/xtls/xray-core/features/stats"
+           _ "github.com/xtls/xray-core/main/distro/all"
+          )
+          const identity = "WRB-R518:7430e131dad6143730c8a70956ae2093cac11f3c:a52db8f6ed19384dbc91a6f7e2cf4c09fbe7c2ca"
+          func BuildIdentity() string { return identity }
+          func CheckVersionX() string { return identity + " / " + xcore.Version() }
+          type CoreCallbackHandler interface { Startup() int; Shutdown() int; OnEmitStatus(int,string) int }
+          type CoreController struct { mu sync.Mutex; callback CoreCallbackHandler; instance *xcore.Instance }
+          func InitCoreEnv(path,key string) error {
+           if path=="" {return errors.New("asset path required")}
+           if err:=os.Setenv("xray.location.asset",path);err!=nil{return err}
+           if err:=os.Setenv("xray.location.cert",path);err!=nil{return err}
+           if key!="" {return os.Setenv("xray.xudp.basekey",key)}
+           return nil
+          }
+          func NewCoreController(cb CoreCallbackHandler) *CoreController {return &CoreController{callback:cb}}
+          func(c *CoreController) StartLoop(content string,fd int32) error {
+           c.mu.Lock();defer c.mu.Unlock()
+           if c.instance!=nil{return errors.New("core already running")}
+           var v struct { Inbounds []struct{Protocol string} }
+           if err:=json.Unmarshal([]byte(content),&v);err!=nil{return errors.New("invalid config")}
+           tun:=false;for _,in:=range v.Inbounds {if in.Protocol=="tun"{tun=true}}
+           if tun!=(fd>0){return errors.New("TUN fd/config mismatch")}
+           if err:=os.Setenv("xray.tun.fd",strconv.Itoa(int(fd)));err!=nil{return err}
+           cfg,err:=xserial.LoadJSONConfig(strings.NewReader(content));if err!=nil{return errors.New("core config rejected")}
+           instance,err:=xcore.New(cfg);if err!=nil{return errors.New("core initialization failed")}
+           if err=instance.Start();err!=nil{_ = instance.Close();return errors.New("core start failed")}
+           c.instance=instance
+           if c.callback!=nil{c.callback.Startup();c.callback.OnEmitStatus(0,"Started; connectivity unverified")}
+           return nil
+          }
+          func(c *CoreController) StopLoop() error {
+           c.mu.Lock();defer c.mu.Unlock()
+           if c.instance==nil{return nil}
+           err:=c.instance.Close();c.instance=nil
+           _=os.Unsetenv("xray.tun.fd")
+           if c.callback!=nil{c.callback.Shutdown()}
+           return err
+          }
+          func(c *CoreController) SelectionCount(tag string) int64 {
+           c.mu.Lock();defer c.mu.Unlock()
+           if c.instance==nil||!strings.HasPrefix(tag,"wrb-pool-"){return -1}
+           m,ok:=c.instance.GetFeature(xstats.ManagerType()).(xstats.Manager);if !ok{return -1}
+           counter:=m.GetCounter("outbound>>>"+tag+">>>wrr>>>selections");if counter==nil{return 0}
+           return counter.Value()
+          }
+          GO_SOURCE
+          cd android-bind
+          go mod init github.com/WXMa1/myxray/libv2ray
+          go mod edit -go=1.27 -require=github.com/xtls/xray-core@v0.0.0 -replace=github.com/xtls/xray-core=../xray-core
+          go mod edit -require=golang.org/x/mobile@v0.0.0-20261011034528-197770444867
+          go mod tidy
+          # gomobile's generated wrappers import bind/seq; keep its pinned dependency.
+          go get golang.org/x/mobile/bind@v0.0.0-20261011034528-197770444867
+          go mod verify
+          gofmt -w bridge.go
+          # Explicitly align native shared-library PT_LOAD segments for 16 KiB Android.
+          export CGO_LDFLAGS="-Wl,-z,max-page-size=16384"
+          gomobile bind -v -target=android/arm,android/arm64,android/amd64 -androidapi 24 -trimpath -ldflags='-s -w -buildid= -checklinkname=0 -extldflags=-Wl,-z,max-page-size=16384' -o ../android-dist/libv2ray.aar .
+          cd ../android-dist
+          for abi in armeabi-v7a arm64-v8a x86_64; do unzip -Z1 libv2ray.aar | grep -Fx "jni/$abi/libgojni.so"; done
+          # Fail the build if either 64-bit ABI has a 4 KiB ELF load segment.
+          for abi in arm64-v8a x86_64; do
+            unzip -p libv2ray.aar "jni/$abi/libgojni.so" > "/tmp/wrb-$abi.so"
+            readelf -lW "/tmp/wrb-$abi.so" | tee "elf-$abi.txt"
+            python3 - "elf-$abi.txt" <<'PY'
+          import sys
+          rows=[s.split() for s in open(sys.argv[1]) if s.strip().startswith("LOAD ")]
+          assert rows and all(int(r[-1],16)>=16384 for r in rows), "16 KiB PT_LOAD alignment required"
+          PY
+          done
+          unzip -p libv2ray.aar classes.jar > /tmp/wrb-classes.jar
+          jar tf /tmp/wrb-classes.jar | grep -Fx 'libv2ray/Libv2ray.class'
+          javap -classpath /tmp/wrb-classes.jar libv2ray.Libv2ray libv2ray.CoreController > java-api.txt
+          grep -q 'buildIdentity' java-api.txt
+          grep -q 'startLoop' java-api.txt
+          sha256sum libv2ray.aar > libv2ray.aar.sha256
+          {
+            echo 'upstream_commit=a52db8f6ed19384dbc91a6f7e2cf4c09fbe7c2ca'
+            echo 'wrr_patch_commit=7430e131dad6143730c8a70956ae2093cac11f3c'
+            echo 'anytls_source_commit=0721f9b543a6c20f503c1ac181eeb27d98d808f2'
+            echo 'health_debounce=2_independent_failed_probes'
+            echo 'core_revision=R5.1.8'
+            echo 'probe_timeout_default=10s;config=probeTimeout;bounds=1s..60s'
+            echo "r518_effective_patch_sha256=$(sha256sum ../r518-effective.patch | cut -d ' ' -f 1)"
+            echo 'android_adapter=WRB-R518'
+            echo 'elf_64bit_min_load_alignment=16384'
+            echo 'gomobile=v0.0.0-20261011034528-197770444867'
+            echo "r517_inline_patch_sha256=$(sha256sum /tmp/r517-health.patch | cut -d ' ' -f 1)"
+            echo "ndk=$NDK_VERSION"
+            cat ../wrr-validation.txt
+          } > build-info-android-aar.txt
+          (cd ../android-bind && go list -m all) > modules.txt
+          cp ../android-bind/{bridge.go,go.mod,go.sum} .
+          cp ../r518-effective.patch .
+      - name: Upload Android AAR and build provenance
+        if: matrix.goos == 'android'
+        uses: actions/upload-artifact@v4
+        with:
+          name: xray-wrr-anytls-r518-android-aar-a52db8f6ed19
+          path: android-dist/
+          if-no-files-found: error
+          retention-days: 14
